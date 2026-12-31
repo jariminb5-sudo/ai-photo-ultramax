@@ -35,8 +35,8 @@ jobs:
       - name: Resolve packages
         run: flutter pub get
 
-      - run: flutter analyze --no-fatal-infos
-        run: flutter analyze
+      - name: Analyze Dart source
+        run: flutter analyze --no-fatal-infos
 
       - name: Build release APK
         run: flutter build apk --release
