@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
@@ -12,6 +13,49 @@ const _bg = Color(0xFF090B12);
 const _panel = Color(0xFF151925);
 const _purple = Color(0xFF9B7BFF);
 const _cyan = Color(0xFF54D8E8);
+
+// Runs in a background isolate so the screen does not freeze.
+Uint8List _processImage(Map<String, Object> args) {
+  var decoded = img.decodeImage(args['bytes'] as Uint8List);
+  if (decoded == null) throw Exception('Unsupported or damaged image.');
+  decoded = img.bakeOrientation(decoded);
+
+  final multiplier = args['multiplier'] as int;
+  final longSide = math.max(decoded.width, decoded.height);
+  // Same scale for both sides, so the photo is not stretched.
+  final scale = math.min(multiplier.toDouble(), 4096 / longSide);
+  final resized = img.copyResize(
+    decoded,
+    width: (decoded.width * scale).round(),
+    height: (decoded.height * scale).round(),
+    interpolation: img.Interpolation.cubic,
+  );
+  return img.encodeJpg(_sharpen(resized, args['amount'] as double), quality: 96);
+}
+
+img.Image _sharpen(img.Image input, double amount) {
+  if (amount <= 0.01 || input.width < 3 || input.height < 3) return input;
+  final output = img.Image.from(input);
+  for (var y = 1; y < input.height - 1; y++) {
+    for (var x = 1; x < input.width - 1; x++) {
+      final c = input.getPixel(x, y);
+      final l = input.getPixel(x - 1, y);
+      final r = input.getPixel(x + 1, y);
+      final t = input.getPixel(x, y - 1);
+      final b = input.getPixel(x, y + 1);
+      int sharp(num center, num sides) =>
+          (center + (4 * center - sides) * amount).round().clamp(0, 255);
+      output.setPixelRgb(
+        x,
+        y,
+        sharp(c.r, l.r + r.r + t.r + b.r),
+        sharp(c.g, l.g + r.g + t.g + b.g),
+        sharp(c.b, l.b + r.b + t.b + b.b),
+      );
+    }
+  }
+  return output;
+}
 
 class AIPhotoUltraApp extends StatelessWidget {
   const AIPhotoUltraApp({super.key});
@@ -30,7 +74,6 @@ class AIPhotoUltraApp extends StatelessWidget {
           surface: _panel,
         ),
         useMaterial3: true,
-        fontFamily: 'Roboto',
       ),
       home: const HomeScreen(),
     );
@@ -57,21 +100,22 @@ class _HomeScreenState extends State<HomeScreen> {
   UpscaleFactor _factor = UpscaleFactor.x2;
   String? _status;
 
-  Future<void> _pickImage(ImageSource source) async {
+  Future<void> _pickImage() async {
+    if (_working) return;
     try {
       final picked = await _picker.pickImage(
-        source: source,
+        source: ImageSource.gallery,
         imageQuality: 100,
         maxWidth: 6000,
       );
-      if (picked == null) return;
+      if (picked == null || !mounted) return;
       setState(() {
         _original = File(picked.path);
         _enhanced = null;
         _status = 'Photo ready. Choose an enhancement option.';
       });
     } catch (e) {
-      _message('Could not open image: $e');
+      if (mounted) setState(() => _status = 'Could not open image: $e');
     }
   }
 
@@ -80,41 +124,28 @@ class _HomeScreenState extends State<HomeScreen> {
     if (source == null || _working) return;
     setState(() {
       _working = true;
-      _status = 'Enhancing on this device…';
+      _enhanced = null;
+      _status = 'Enhancing… please keep the app open (1-2 minutes).';
     });
     try {
-      final bytes = await source.readAsBytes();
-      final decoded = img.decodeImage(bytes);
-      if (decoded == null) throw Exception('Unsupported or damaged image.');
-
-      // Phase 1 offline engine: resize + modest unsharp-mask-like convolution.
-      // This improves presentation but cannot recover details absent from the source.
-      final multiplier = switch (_factor) {
-        UpscaleFactor.x2 => 2,
-        UpscaleFactor.x4 => 4,
-        UpscaleFactor.x8 => 8,
-      };
-      final maxSide = 4096;
-      final targetW = math.min(decoded.width * multiplier, maxSide);
-      final targetH = math.min(decoded.height * multiplier, maxSide);
-      final resized = img.copyResize(
-        decoded,
-        width: targetW,
-        height: targetH,
-        interpolation: img.Interpolation.cubic,
-      );
-
-      final amount = (_strength * 1.25).clamp(0.0, 1.25);
-      final sharpened = _sharpen(resized, amount);
+      final result = await compute(_processImage, <String, Object>{
+        'bytes': await source.readAsBytes(),
+        'multiplier': switch (_factor) {
+          UpscaleFactor.x2 => 2,
+          UpscaleFactor.x4 => 4,
+          UpscaleFactor.x8 => 8,
+        },
+        'amount': (_strength * 1.25).clamp(0.0, 1.25),
+      });
       final directory = await getApplicationDocumentsDirectory();
       final output = File(
         '${directory.path}/ai_photo_ultra_${DateTime.now().millisecondsSinceEpoch}.jpg',
       );
-      await output.writeAsBytes(img.encodeJpg(sharpened, quality: 96));
+      await output.writeAsBytes(result);
       if (!mounted) return;
       setState(() {
         _enhanced = output;
-        _status = 'Offline enhancement complete. Saved in app storage.';
+        _status = 'Done! Scroll down to see the result.';
       });
     } catch (e) {
       if (mounted) setState(() => _status = 'Enhancement failed: $e');
@@ -123,53 +154,10 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  img.Image _sharpen(img.Image input, double amount) {
-    if (amount <= 0.01 || input.width < 3 || input.height < 3) return input;
-    final output = img.Image(width: input.width, height: input.height);
-    const kernel = [0, -1, 0, -1, 5, -1, 0, -1, 0];
-    for (var y = 0; y < input.height; y++) {
-      for (var x = 0; x < input.width; x++) {
-        final center = input.getPixel(x, y);
-        if (x == 0 || y == 0 || x == input.width - 1 || y == input.height - 1) {
-          output.setPixel(x, y, center);
-          continue;
-        }
-        final sums = [0.0, 0.0, 0.0];
-        var k = 0;
-        for (var dy = -1; dy <= 1; dy++) {
-          for (var dx = -1; dx <= 1; dx++) {
-            final p = input.getPixel(x + dx, y + dy);
-            final weight = kernel[k++].toDouble();
-            sums[0] += p.r * weight;
-            sums[1] += p.g * weight;
-            sums[2] += p.b * weight;
-          }
-        }
-        final channels = [
-          center.r + (sums[0] - center.r) * amount,
-          center.g + (sums[1] - center.g) * amount,
-          center.b + (sums[2] - center.b) * amount,
-        ];
-        output.setPixelRgb(
-          x, y,
-          channels[0].round().clamp(0, 255),
-          channels[1].round().clamp(0, 255),
-          channels[2].round().clamp(0, 255),
-        );
-      }
-    }
-    return output;
-  }
-
   Future<void> _shareResult() async {
     final file = _enhanced;
     if (file == null) return;
     await Share.shareXFiles([XFile(file.path)], text: 'Enhanced with AI Photo Ultra');
-  }
-
-  void _message(String text) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
   @override
@@ -177,7 +165,6 @@ class _HomeScreenState extends State<HomeScreen> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: _bg,
-        titleSpacing: 20,
         title: const Row(children: [
           Icon(Icons.auto_awesome, color: _purple),
           SizedBox(width: 9),
@@ -189,10 +176,7 @@ class _HomeScreenState extends State<HomeScreen> {
             onPressed: () => showAboutDialog(
               context: context,
               applicationName: 'AI Photo Ultra',
-              applicationVersion: '1.0.0 Phase 1',
-              children: const [
-                Text('Offline enhancement is available in this prototype. Cloud AI restoration will be connected in a later phase.'),
-              ],
+              applicationVersion: '1.0.1 Phase 1',
             ),
             icon: const Icon(Icons.info_outline),
           ),
@@ -204,27 +188,18 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             _hero(),
             const SizedBox(height: 20),
-            _sectionTitle('Your photo', 'Choose an image to begin'),
-            const SizedBox(height: 10),
             _photoArea(),
             const SizedBox(height: 20),
-            _sectionTitle('Enhancement settings', 'Tune your output'),
-            const SizedBox(height: 12),
             _settingsPanel(),
             const SizedBox(height: 18),
             _enhanceButton(),
             if (_status != null) ...[
               const SizedBox(height: 12),
-              Text(_status!, style: const TextStyle(color: Colors.white70, fontSize: 12)),
+              Text(_status!, style: const TextStyle(color: Colors.white70)),
             ],
             if (_enhanced != null) ...[
               const SizedBox(height: 20),
-              _sectionTitle('Enhanced result', 'Your processed image'),
-              const SizedBox(height: 10),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(18),
-                child: Image.file(_enhanced!, fit: BoxFit.contain),
-              ),
+              Image.file(_enhanced!, fit: BoxFit.contain),
               const SizedBox(height: 12),
               OutlinedButton.icon(
                 onPressed: _shareResult,
@@ -233,11 +208,17 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ],
             const SizedBox(height: 20),
-            _cloudCard(),
+            const Card(
+              child: ListTile(
+                leading: Icon(Icons.cloud_outlined, color: _cyan),
+                title: Text('Cloud AI restoration'),
+                subtitle: Text('Real-ESRGAN and face restoration: coming in Phase 2.'),
+              ),
+            ),
             const SizedBox(height: 14),
             const Text(
-              'Note: Offline mode resizes and sharpens pixels. It does not use generative AI and cannot reliably recreate missing facial or image details. Cloud AI restoration is planned for Phase 2.',
-              style: TextStyle(color: Colors.white38, fontSize: 11, height: 1.5),
+              'Offline mode resizes and sharpens pixels. It does not use generative AI. Output is limited to 4096px on the long side.',
+              style: TextStyle(color: Colors.white38, fontSize: 11),
             ),
           ],
         ),
@@ -246,172 +227,91 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _hero() => Container(
-    padding: const EdgeInsets.all(20),
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(24),
-      gradient: const LinearGradient(
-        colors: [Color(0xFF29204D), Color(0xFF142A3C), Color(0xFF151925)],
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-      ),
-      border: Border.all(color: Colors.white.withValues(alpha: .08)),
-    ),
-    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(color: Colors.white.withValues(alpha: .10), borderRadius: BorderRadius.circular(30)),
-        child: const Text('AI-POWERED PHOTO STUDIO', style: TextStyle(fontSize: 10, letterSpacing: 1.2, fontWeight: FontWeight.bold)),
-      ),
-      const SizedBox(height: 15),
-      const Text('Bring every detail\nback to life.', style: TextStyle(fontSize: 29, height: 1.12, fontWeight: FontWeight.w800)),
-      const SizedBox(height: 8),
-      const Text('Upscale, sharpen and improve your photos.', style: TextStyle(color: Colors.white70)),
-      const SizedBox(height: 16),
-      Row(children: const [
-        _MiniFeature(icon: Icons.hd, label: 'HD output'),
-        SizedBox(width: 14),
-        _MiniFeature(icon: Icons.offline_bolt, label: 'Offline tools'),
-      ]),
-    ]),
-  );
-
-  Widget _sectionTitle(String title, String subtitle) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-      const SizedBox(height: 3),
-      Text(subtitle, style: const TextStyle(color: Colors.white54, fontSize: 12)),
-    ],
-  );
+        padding: const EdgeInsets.all(20),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(24),
+          gradient: const LinearGradient(
+            colors: [Color(0xFF29204D), Color(0xFF142A3C), _panel],
+          ),
+        ),
+        child: const Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Bring every detail\nback to life.',
+                style: TextStyle(fontSize: 29, height: 1.12, fontWeight: FontWeight.w800)),
+            SizedBox(height: 8),
+            Text('Upscale, sharpen and improve your photos.',
+                style: TextStyle(color: Colors.white70)),
+          ],
+        ),
+      );
 
   Widget _photoArea() => Container(
-    height: 220,
-    decoration: BoxDecoration(
-      color: _panel,
-      borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: _purple.withValues(alpha: .35)),
-    ),
-    child: _original == null
-      ? InkWell(
-          borderRadius: BorderRadius.circular(20),
-          onTap: () => _pickImage(ImageSource.gallery),
-          child: const Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-            Icon(Icons.add_photo_alternate_outlined, size: 42, color: _purple),
-            SizedBox(height: 10),
-            Text('Select a photo', style: TextStyle(fontWeight: FontWeight.bold)),
-            SizedBox(height: 4),
-            Text('JPG, PNG or image from gallery', style: TextStyle(color: Colors.white54, fontSize: 12)),
-          ]),
-        )
-      : Stack(fit: StackFit.expand, children: [
-          ClipRRect(borderRadius: BorderRadius.circular(20), child: Image.file(_original!, fit: BoxFit.contain)),
-          Positioned(
-            right: 10, top: 10,
-            child: IconButton.filled(
-              onPressed: () => _pickImage(ImageSource.gallery),
-              icon: const Icon(Icons.edit),
-              tooltip: 'Change photo',
-            ),
-          ),
-        ]),
-  );
+        height: 220,
+        decoration: BoxDecoration(color: _panel, borderRadius: BorderRadius.circular(20)),
+        child: InkWell(
+          onTap: _pickImage,
+          child: _original == null
+              ? const Center(child: Text('Tap to select a photo'))
+              : Image.file(_original!, fit: BoxFit.contain),
+        ),
+      );
 
-  Widget _settingsPanel() => Container(
-    padding: const EdgeInsets.all(16),
-    decoration: BoxDecoration(color: _panel, borderRadius: BorderRadius.circular(20), border: Border.all(color: Colors.white10)),
-    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const Text('Upscale factor', style: TextStyle(fontWeight: FontWeight.bold)),
-      const SizedBox(height: 10),
-      Row(children: UpscaleFactor.values.map((factor) {
-        final selected = _factor == factor;
-        final label = switch (factor) { UpscaleFactor.x2 => '2×', UpscaleFactor.x4 => '4×', UpscaleFactor.x8 => '8×' };
-        return Expanded(child: Padding(
-          padding: const EdgeInsets.only(right: 7),
-          child: ChoiceChip(
-            label: Center(child: Text(label)),
-            selected: selected,
-            onSelected: (_) => setState(() => _factor = factor),
-            selectedColor: _purple.withValues(alpha: .25),
-            side: BorderSide(color: selected ? _purple : Colors.white12),
+  Widget _settingsPanel() => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Upscale factor'),
+          Wrap(
+            spacing: 8,
+            children: UpscaleFactor.values
+                .map((f) => ChoiceChip(
+                      label: Text(switch (f) {
+                        UpscaleFactor.x2 => '2×',
+                        UpscaleFactor.x4 => '4×',
+                        UpscaleFactor.x8 => '8×',
+                      }),
+                      selected: _factor == f,
+                      onSelected: (_) => setState(() => _factor = f),
+                    ))
+                .toList(),
           ),
-        ));
-      }).toList()),
-      const SizedBox(height: 12),
-      const Text('Enhancement style', style: TextStyle(fontWeight: FontWeight.bold)),
-      const SizedBox(height: 9),
-      Wrap(spacing: 7, runSpacing: 7, children: [
-        _modeChip(EnhanceMode.natural, 'Natural'),
-        _modeChip(EnhanceMode.detail, 'More detail'),
-        _modeChip(EnhanceMode.portrait, 'Portrait'),
-      ]),
-      const SizedBox(height: 16),
-      Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-        const Text('Enhancement strength', style: TextStyle(fontWeight: FontWeight.bold)),
-        Text('${(_strength * 100).round()}%', style: const TextStyle(color: _cyan, fontWeight: FontWeight.bold)),
-      ]),
-      Slider(
-        value: _strength,
-        onChanged: (v) => setState(() => _strength = v),
-        min: 0, max: 1,
-      ),
-      const Text('Higher strength applies stronger sharpening.', style: TextStyle(color: Colors.white38, fontSize: 11)),
-    ]),
-  );
-
-  Widget _modeChip(EnhanceMode mode, String label) => ChoiceChip(
-    label: Text(label),
-    selected: _mode == mode,
-    onSelected: (_) => setState(() => _mode = mode),
-    selectedColor: _cyan.withValues(alpha: .18),
-    side: BorderSide(color: _mode == mode ? _cyan : Colors.white12),
-  );
+          const SizedBox(height: 12),
+          const Text('Enhancement style'),
+          Wrap(
+            spacing: 8,
+            children: EnhanceMode.values
+                .map((m) => ChoiceChip(
+                      label: Text(switch (m) {
+                        EnhanceMode.natural => 'Natural',
+                        EnhanceMode.detail => 'More detail',
+                        EnhanceMode.portrait => 'Portrait',
+                      }),
+                      selected: _mode == m,
+                      onSelected: (_) => setState(() {
+                        _mode = m;
+                        _strength = switch (m) {
+                          EnhanceMode.natural => 0.4,
+                          EnhanceMode.detail => 0.7,
+                          EnhanceMode.portrait => 0.25,
+                        };
+                      }),
+                    ))
+                .toList(),
+          ),
+          const SizedBox(height: 12),
+          Text('Strength ${(_strength * 100).round()}%', style: const TextStyle(color: _cyan)),
+          Slider(value: _strength, onChanged: (v) => setState(() => _strength = v)),
+        ],
+      );
 
   Widget _enhanceButton() => SizedBox(
-    height: 54,
-    child: FilledButton.icon(
-      onPressed: _original == null || _working ? null : _enhanceOffline,
-      icon: _working
-        ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-        : const Icon(Icons.auto_awesome),
-      label: Text(_working ? 'Enhancing…' : 'Enhance photo offline'),
-      style: FilledButton.styleFrom(
-        backgroundColor: _purple,
-        foregroundColor: Colors.white,
-        textStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      ),
-    ),
-  );
-
-  Widget _cloudCard() => Container(
-    padding: const EdgeInsets.all(15),
-    decoration: BoxDecoration(
-      color: const Color(0xFF101E2A),
-      borderRadius: BorderRadius.circular(18),
-      border: Border.all(color: _cyan.withValues(alpha: .25)),
-    ),
-    child: const Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Icon(Icons.cloud_outlined, color: _cyan, size: 25),
-      SizedBox(width: 12),
-      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('Cloud AI restoration', style: TextStyle(fontWeight: FontWeight.bold)),
-        SizedBox(height: 4),
-        Text('Real-ESRGAN and face restoration will be connected in Phase 2. Internet connection will be required.', style: TextStyle(color: Colors.white60, fontSize: 11, height: 1.4)),
-        SizedBox(height: 7),
-        Text('COMING IN PHASE 2', style: TextStyle(color: _cyan, fontSize: 9, letterSpacing: 1.1, fontWeight: FontWeight.bold)),
-      ])),
-    ]),
-  );
-}
-
-class _MiniFeature extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  const _MiniFeature({required this.icon, required this.label});
-  @override
-  Widget build(BuildContext context) => Row(children: [
-    Icon(icon, color: _cyan, size: 17),
-    const SizedBox(width: 5),
-    Text(label, style: const TextStyle(fontSize: 11, color: Colors.white70)),
-  ]);
+        height: 54,
+        child: FilledButton.icon(
+          onPressed: _original == null || _working ? null : _enhanceOffline,
+          icon: _working
+              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.auto_awesome),
+          label: Text(_working ? 'Enhancing…' : 'Enhance photo offline'),
+        ),
+      );
 }
